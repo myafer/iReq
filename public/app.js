@@ -9591,6 +9591,11 @@ function bind() {
         renderDetail();
       }
       toast(`连续 ${msg.count || 2} 次握手失败，${msg.host} 已自动改为透传（看不到明文）`);
+    } else if (msg.type === 'passthrough-session') {
+      // 不确定信号（握手超时 / 批量熔断）只做本次运行的临时跳过：不写白名单，重启自动恢复
+      toast(`${msg.host} 本次运行临时改为透传（重启后自动恢复解密）`);
+    } else if (msg.type === 'passthrough-burst') {
+      toast('短时间内大量域名握手失败，已暂停自动固化（可能是网络 / 证书环境异常）');
     } else if (msg.type === 'network-sim') {
       // 别的窗口改了规则：同步角标和侧栏开关；正在输入时不重绘面板，避免打断编辑
       S.networkSim = normalizeNetSim(msg.sim);

@@ -66,6 +66,8 @@ const SUITES = [
   ['握手失败处理后清除', 'check-tls-clear.js'],
   // 会改白名单配置 / 清诊断，脚本内部自己恢复现场
   ['握手失败自动跳过解密', 'check-passthrough-auto.js'],
+  // 纯 Node：不连服务、不碰用户数据，验证自动跳过的误伤防护（v1.7.1）
+  ['自动跳过误伤防护', 'check-auto-skip-heal.js'],
   // 会改 networkSim 配置并清空流量，放最末；脚本结束会自己恢复现场
   ['网络模拟', 'check-network-sim.js'],
   ['断网/弱网即时生效', 'check-net-live.js'],

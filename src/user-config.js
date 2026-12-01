@@ -21,6 +21,16 @@ function savePersistedConfig(dataDir, cfg) {
   if (cfg.passthroughMeta && typeof cfg.passthroughMeta === 'object') {
     out.passthroughMeta = cfg.passthroughMeta;
   }
+  // 「解密成功过」的域名必须跟着落盘：自动跳过解密只对「从未成功过」的域名生效，
+  // 这份记录原来只在内存里，重启即失忆，正常域名下一次偶发握手超时就被永久拉黑。
+  if (cfg.okHosts && typeof cfg.okHosts === 'object') {
+    const entries = Object.entries(cfg.okHosts)
+      .map(([h, t]) => [String(h || '').toLowerCase(), Number(t) || 0])
+      .filter(([h, t]) => h && t > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 500);
+    if (entries.length) out.okHosts = Object.fromEntries(entries);
+  }
   // 首启引导只值得看一次：存服务端而不是 localStorage，
   // 否则换个浏览器 / 清一次缓存就又弹一遍。
   if (cfg.onboarded === true) out.onboarded = true;

@@ -267,6 +267,11 @@ class ConsoleServer {
         })
       : null;
     this._ensurePassthroughMeta();
+    // 白名单是落盘的，但「已自动跳过」的诊断行原本只在内存里：重启后重建，
+    // 否则用户既看不到明文、列表里也没有任何提示，只能看到请求凭空消失。
+    if (this.proxy && typeof this.proxy.restoreAutoSkipDiagnostics === 'function') {
+      this.proxy.restoreAutoSkipDiagnostics();
+    }
   }
 
   /** 启动参数 / 老配置里的白名单没有来源元数据，补一个「原有配置」标签 */
@@ -334,6 +339,11 @@ class ConsoleServer {
     }
     for (const key of Object.keys(meta)) if (!seen.has(key)) delete meta[key];
     this.config.passthrough = next;
+    // 被删掉的规则若之前是会话级跳过，也要一起撤，否则白名单删了流量还是被跳过
+    const removed = prev.filter((r) => !seen.has(normalizePassthroughRule(r)));
+    if (this.proxy && typeof this.proxy.clearSessionSkip === 'function') {
+      for (const rule of removed) this.proxy.clearSessionSkip(rule);
+    }
     if (this.proxy && typeof this.proxy.clearTlsFailures === 'function') {
       // 自动跳过的那条不清：列表里那一行就是「这个域名看不到明文」的唯一标记，
       // 用户还要靠它点「重新尝试解密」。手动加白名单则照旧清掉诊断。
@@ -563,6 +573,23 @@ class ConsoleServer {
       this.proxy.on('passthrough-auto', (info) => {
         if (this.dataDir) savePersistedConfig(this.dataDir, this.config);
         this._broadcast({ type: 'passthrough-auto', ...info, passthrough: this.config.passthrough || [] });
+      });
+      // 会话级跳过 / 批量熔断：不落盘，只通知界面（诊断行的 skipped 标记由 tls-failure 带出）
+      this.proxy.on('passthrough-session', (info) =>
+        this._broadcast({ type: 'passthrough-session', ...info })
+      );
+      this.proxy.on('passthrough-burst', (info) =>
+        this._broadcast({ type: 'passthrough-burst', ...info })
+      );
+      // 「解密成功过」的域名节流落盘：只有出现新域名才提示，5s 合并一次写盘
+      let okSaveTimer = null;
+      this.proxy.on('ok-hosts', () => {
+        if (!this.dataDir || okSaveTimer) return;
+        okSaveTimer = setTimeout(() => {
+          okSaveTimer = null;
+          if (this.dataDir) savePersistedConfig(this.dataDir, this.config);
+        }, 5000);
+        if (okSaveTimer.unref) okSaveTimer.unref();
       });
       // 条件告警：规则命中时广播，所有打开的窗口都会弹提示
       this.proxy.on('alert', (alert) => this._broadcast({ type: 'alert', alert }));

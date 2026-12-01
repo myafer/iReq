@@ -193,6 +193,20 @@ const AUTO_SKIP_REASONS = new Set(['untrusted', 'alpn', 'no-request', 'non-http'
  * 本来能看到明文的域名永久关掉了。
  */
 const TLS_IDLE_SKIP_AFTER = 3;
+/**
+ * 握手失败计数的时间窗口：只统计「最近这段时间内」的连续失败。
+ * 原来是终身累计，跨天 / 换网络 / VPN 切换留下的偶发失败会一直累加，
+ * 攒够 2 次就把域名写死 —— 一次网络抖动就能固化一批（v1.7.1 修）。
+ */
+const TLS_FAIL_WINDOW_MS = 5 * 60 * 1000;
+/**
+ * 批量熔断：短时间内大量不同域名同时被自动跳过，几乎一定是环境异常
+ * （系统代理瞬断 / 根证书状态变化 / VPN 切换），不是这些域名各自解不开。
+ * 超过上限就进入冷却，期间只做会话级跳过、不再落盘固化。
+ */
+const AUTO_SKIP_BURST_WINDOW_MS = 30 * 1000;
+const AUTO_SKIP_BURST_MAX = 5;
+const AUTO_SKIP_COOLDOWN_MS = 5 * 60 * 1000;
 
 /**
  * 解密范围（默认「只解密你指定的」）。
@@ -375,8 +389,23 @@ class ProxyServer extends EventEmitter {
     this.config = cfg;
     this.connections = new Set();
     this.stats = { total: 0, mocked: 0, errors: 0, bytes: 0, tunneled: 0, tlsFailed: 0, safeTunneled: 0, simulated: 0 };
-    /** 解密成功过的域名（host → 时间）。空闲超时要不要自动跳过靠它兜住误判 */
+    /**
+     * 解密成功过的域名（host → 时间）。空闲超时要不要自动跳过靠它兜住误判。
+     * v1.7.1：从落盘配置恢复。原来只在内存里，每次重启都失忆，于是「曾经能正常
+     * 看到明文」的域名被当成生面孔，几次偶发握手超时就被永久写进白名单 ——
+     * 这正是「请求凭空消失、且重启后复发」的根因。
+     */
     this._okHosts = new Map();
+    const savedOk = cfg.okHosts && typeof cfg.okHosts === 'object' ? cfg.okHosts : {};
+    for (const [h, t] of Object.entries(savedOk)) {
+      const host = String(h).toLowerCase();
+      const ts = Number(t) || 0;
+      if (host && ts > 0) this._okHosts.set(host, ts);
+    }
+    /** 会话级跳过：不确定信号（idle）或批量熔断时只在这次运行内生效，重启自动恢复，绝不落盘 */
+    this._sessionSkip = new Set();
+    /** 批量熔断：短时大量域名被自动跳过说明是环境异常，进入冷却 */
+    this._autoSkipBurst = { start: 0, count: 0, cooldownUntil: 0 };
     // 握手失败的域名：客户端不认我们的证书（证书固定 / App 自带校验），提示用户加白名单
     this.tlsFailures = new Map();
     // 每条跳过解密规则实际拦下多少 CONNECT，管理列表里用来证明「规则真的生效了」
@@ -628,6 +657,11 @@ class ProxyServer extends EventEmitter {
    * 只限制「本机 + 系统代理接管」：手机流量不受影响，显式 --proxy 的自检/开发流量也不受影响。
    */
   _shouldDecrypt(host, port, clientIp, appName) {
+    // 会话级跳过（不确定信号触发）：只在内存里，app 重启自动恢复，不会被固化成永久规则
+    const lh = String(host || '').toLowerCase();
+    if (this._sessionSkip && this._sessionSkip.has(lh)) {
+      return { decrypt: false, reason: 'passthrough', rule: lh, session: true };
+    }
     const matched = (this.config.passthrough || []).find((p) => passthroughMatches(host, [p]));
     if (matched) {
       // 兜底：白名单也可能来自启动配置 / 落盘文件，没经过 /api/config PUT。
@@ -1088,7 +1122,10 @@ class ProxyServer extends EventEmitter {
    */
   clearTlsFailures(hostOrRule) {
     const rule = String(hostOrRule || '').trim().toLowerCase().replace(/^\*?\./, '');
-    if (!rule || !this.tlsFailures.size) return 0;
+    if (!rule) return 0;
+    // 「重新尝试解密 / 删规则」时会话级跳过也要一起撤，否则白名单删了流量还是被跳过
+    if (typeof this.clearSessionSkip === 'function') this.clearSessionSkip(rule);
+    if (!this.tlsFailures.size) return 0;
     const hosts = [];
     for (const h of this.tlsFailures.keys()) {
       const lh = String(h).toLowerCase();
@@ -1099,15 +1136,82 @@ class ProxyServer extends EventEmitter {
     return hosts.length;
   }
 
+  /** 撤掉某个域名（含子域）的会话级跳过：给「重新尝试解密」和删除规则用 */
+  clearSessionSkip(hostOrRule) {
+    const rule = String(hostOrRule || '').trim().toLowerCase().replace(/^\*?\./, '');
+    // 自检里会用只挂了部分方法的 fake 对象调这里，集合可能没初始化
+    if (!rule || !this._sessionSkip || typeof this._sessionSkip[Symbol.iterator] !== 'function') return 0;
+    let n = 0;
+    for (const s of this._sessionSkip) {
+      if (s === rule || s.endsWith('.' + rule) || passthroughMatches(s, [rule])) {
+        this._sessionSkip.delete(s);
+        n += 1;
+      }
+    }
+    return n;
+  }
+
+  /** 批量熔断：短时内大量域名被强信号打到阈值，视为环境异常，降级为会话级跳过 */
+  _autoSkipBursting() {
+    const b = this._autoSkipBurst;
+    const now = Date.now();
+    if (now - b.start > AUTO_SKIP_BURST_WINDOW_MS) {
+      b.start = now;
+      b.count = 0;
+    }
+    if (now < b.cooldownUntil) return true;
+    b.count += 1;
+    if (b.count > AUTO_SKIP_BURST_MAX) {
+      b.cooldownUntil = now + AUTO_SKIP_COOLDOWN_MS;
+      this.emit('passthrough-burst', {
+        count: b.count,
+        windowMs: AUTO_SKIP_BURST_WINDOW_MS,
+        pausedUntil: b.cooldownUntil,
+        cooldownMs: AUTO_SKIP_COOLDOWN_MS,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  /** 会话级跳过：只加进内存集合并断掉存量连接，绝不写 config / 落盘 */
+  _addSessionSkip(key, rec) {
+    if (!this._sessionSkip.has(key)) {
+      this._sessionSkip.add(key);
+      try {
+        this.applyPassthrough([], [key]);
+      } catch (_) {
+        /* 断连接失败不影响后续判定 */
+      }
+    }
+    this.emit('passthrough-session', {
+      host: key,
+      reason: rec.reason || '',
+      error: rec.error || '',
+      count: rec.count || 1,
+    });
+  }
+
   /**
-   * 自动把某个域名加进「跳过解密」：不再给它签证书，之后原样透传。
-   * 诊断记录**保留**（带 skipped 标记），因为列表里那一行就是用户唯一能看到的
-   * 「这个域名为什么看不到明文」的入口 —— 处理完自己点「重新尝试解密」即可。
+   * 自动把某个域名「跳过解密」。
+   *
+   * v1.7.1 分两档：
+   *  · 不确定信号（idle = 连上却没等到 ClientHello）或批量熔断 → 只做会话级跳过，
+   *    重启自动恢复。TLS handshake timeout 在 VPN / 连接池复用 / 预连接里很常见，
+   *    根本不代表这个域名解不开；原来却把它永久写进白名单，是「请求凭空消失」的主因。
+   *  · 确定信号（不认证书 / 只接受 h2 / 非 HTTP 等）→ 照旧落盘固化。
+   * 无论哪一档，诊断记录都保留（带 skipped 标记），用户可点「重新尝试解密」恢复。
    */
   autoSkipDecrypt(host, rec) {
     const key = String(host || '').toLowerCase();
     if (!key) return false;
     if (passthroughMatches(key, this.config.passthrough || [])) return false;
+
+    if (rec.reason === 'idle' || this._autoSkipBursting()) {
+      this._addSessionSkip(key, rec);
+      return true;
+    }
+
     this.config.passthrough = [...(this.config.passthrough || []), key];
     this.config.passthroughMeta = {
       ...(this.config.passthroughMeta || {}),
@@ -1134,8 +1238,16 @@ class ProxyServer extends EventEmitter {
     // 已加入跳过解密的域名不再解密，理论上不会再失败；但加白名单之前建立的
     // 旧 MITM 连接可能晚一点才报错，别让它把刚清掉的记录又顶回列表顶部。
     if (passthroughMatches(host, this.config.passthrough)) return;
+    if (this._sessionSkip && this._sessionSkip.has(String(host || '').toLowerCase())) return;
     this.stats.tlsFailed += 1;
-    const rec = this.tlsFailures.get(host) || { host, port, count: 0, error: '', lastAt: 0 };
+    const now = Date.now();
+    const rec = this.tlsFailures.get(host) || { host, port, count: 0, error: '', lastAt: 0, windowStart: now };
+    // 失败计数只在最近一个时间窗口内累计：跨天 / 换网络留下的偶发失败不该累加成「连续失败」
+    if (!rec.windowStart || now - rec.windowStart > TLS_FAIL_WINDOW_MS) {
+      rec.count = 0;
+      rec.windowStart = now;
+      rec.skipped = false;
+    }
     rec.count += 1;
     rec.error = String((err && err.message) || err).slice(0, 160);
     rec.reason = classifyTlsFailure(err, info);
@@ -1144,21 +1256,21 @@ class ProxyServer extends EventEmitter {
       alpn: info.alpn || false,
       established: Boolean(info.established),
     };
-    rec.lastAt = Date.now();
+    rec.lastAt = now;
     this.tlsFailures.set(host, rec);
     // 实时推给控制台：握手失败直接出现在主列表，不必去设置页翻诊断区
     this.emit('tls-failure', { ...rec });
 
     // 连续失败到阈值 → 自动跳过解密；再推一次带 skipped 的记录，界面据此改标记。
-    // 空闲超时单独判定：这个域名从没解密成功过才跳（Apple 系 App 的预连接就是这样，
-    // 跳过之后它们走隧道，App 恢复正常，其它域名照样抓明文）。
+    // 空闲超时只有「这个域名从未解密成功过」才走到这里（_okHosts 现在跨重启保留）；
+    // 即便命中也只做会话级跳过（autoSkipDecrypt 按 reason 分流），不会永久固化。
     const wantSkip =
       (!rec.skipped && rec.count >= TLS_AUTO_SKIP_AFTER && AUTO_SKIP_REASONS.has(rec.reason)) ||
       (!rec.skipped && shouldSkipIdle(rec, this._okHosts.has(String(host).toLowerCase())));
     if (wantSkip) {
       if (this.autoSkipDecrypt(host, rec)) {
         rec.skipped = true;
-        rec.skippedAt = Date.now();
+        rec.skippedAt = now;
         this.tlsFailures.set(host, rec);
         this.emit('tls-failure', { ...rec });
       }
@@ -1207,6 +1319,36 @@ class ProxyServer extends EventEmitter {
   }
 
   /** 诊断信息：握手失败的域名，可直接拿来加进「跳过解密的域名」 */
+  /**
+   * 重启后把「已自动跳过解密」的域名重新挂成诊断行。
+   * 白名单是落盘的，但诊断行原本只在内存里 —— 不重建的话用户重启后既看不到
+   * 明文、列表里也没有任何提示，只能看到「请求凭空消失」。挂上之后详情里的
+   * 「重新尝试解密」就能一键把规则删掉，不再是静默黑洞。
+   */
+  restoreAutoSkipDiagnostics() {
+    const meta = this.config.passthroughMeta || {};
+    let n = 0;
+    for (const [key, m] of Object.entries(meta)) {
+      const host = String(key).toLowerCase();
+      if (!host || !m || !m.auto || this.tlsFailures.has(host)) continue;
+      const at = Number(m.at || m.addedAt) || Date.now();
+      this.tlsFailures.set(host, {
+        host,
+        port: 443,
+        count: TLS_AUTO_SKIP_AFTER,
+        error: String(m.error || ''),
+        reason: String(m.reason || ''),
+        skipped: true,
+        skippedAt: at,
+        lastAt: at,
+        restored: true,
+        detail: { sni: '', alpn: false, established: false },
+      });
+      n += 1;
+    }
+    return n;
+  }
+
   diagnostics() {
     return {
       tlsFailures: [...this.tlsFailures.values()].sort((a, b) => b.count - a.count),
@@ -2706,10 +2848,27 @@ class ProxyServer extends EventEmitter {
     for (const hit of hits) this.emit('alert', hit);
   }
 
+  /**
+   * 记下一次「这个域名成功走通了解密链路」。
+   * 同时写回 config（同一引用）并发事件让控制台节流落盘：重启后仍记得「它成功过」。
+   * 抽成独立方法，自检可直接覆盖，不必构造整套 store / 规则引擎。
+   */
+  _noteOkHost(host) {
+    const okHost = String(host || '').toLowerCase();
+    if (!okHost) return;
+    const now = Date.now();
+    const isNew = !this._okHosts.has(okHost);
+    this._okHosts.set(okHost, now);
+    if (!this.config.okHosts || typeof this.config.okHosts !== 'object') this.config.okHosts = {};
+    this.config.okHosts[okHost] = now;
+    // 只在出现新域名时提示落盘，避免每条 flow 都写文件
+    if (isNew) this.emit('ok-hosts', { host: okHost });
+  }
+
   _record(fields, ctx) {
     // 这条请求真的走通了解密链路：记下域名，空闲超时判定时不至于把它误跳过
     const okHost = String((fields && fields.host) || (ctx && ctx.flow && ctx.flow.host) || '').toLowerCase();
-    if (okHost && fields && fields.status) this._okHosts.set(okHost, Date.now());
+    if (okHost && fields && fields.status) this._noteOkHost(okHost);
     if (ctx && ctx.flow) {
       // 主链路一定已有占位记录。它可能刚被「清空」或被挤出环形队列：
       // 这时只丢弃，绝不退化成新增——否则点完清空，在途请求的收尾会把行带回来。
@@ -2753,5 +2912,9 @@ module.exports = {
   MITM_SCOPE_DEFAULT,
   TLS_IDLE_SKIP_AFTER,
   TLS_AUTO_SKIP_AFTER,
+  TLS_FAIL_WINDOW_MS,
+  AUTO_SKIP_BURST_WINDOW_MS,
+  AUTO_SKIP_BURST_MAX,
+  AUTO_SKIP_COOLDOWN_MS,
   classifyTlsFailure,
 };
