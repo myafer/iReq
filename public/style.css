@@ -5383,7 +5383,7 @@ html[data-ws-sidebar="off"] .ws-sidebar { display: none; }
 .ws-recent { min-width: 0; border-left: 1px solid var(--border); padding-left: 22px; }
 .ws-recent-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 10px; font-size: 13px; }
 .ws-recent-head .hint { font-size: 11px; }
-.ws-recent .rules { max-height: calc(100vh - 250px); overflow: auto; padding-right: 4px; }
+.ws-recent .rules { max-height: none; overflow: auto; padding-right: 4px; }
 
 /* 内嵌编辑器：不再是浮层弹窗 */
 #modalRules #modalRule.modal {
@@ -6238,7 +6238,7 @@ body.dragging-file::after {
 .msg-list {
   border: 1px solid var(--border);
   border-radius: 8px;
-  max-height: 52vh;
+  max-height: calc(100vh - 220px);
   overflow: auto;
 }
 
@@ -9317,13 +9317,45 @@ body:not(.dock-hidden) #localChip {
 }
 
 .sec-scroll-body {
-  padding: 5px 8px 8px;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
 }
 
 .sec-scroll-body .body-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
   margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 8px 10px 12px;
   font-size: calc(12px * var(--ui-scale));
   line-height: 1.42;
+}
+
+.sec-scroll-body .json-fold {
+  padding-left: calc(50px * var(--ui-scale));
+}
+
+.sec-scroll-body .bin-preview {
+  flex: 1 1 auto;
+  align-items: center;
+}
+
+.sec-scroll-body .bin-preview img {
+  max-height: 100%;
+}
+
+.sec-scroll-body > p.hint {
+  margin: 0;
+  padding: 12px 14px;
+}
+
+.dbody:not(.can-split) pre.code-block {
+  max-height: none;
 }
 
 .sec-scroll .kv.headers .kv-row {
