@@ -854,8 +854,18 @@ function renderList() {
   // 默认「全部」视图把诊断行置顶；一旦用了搜索 / 侧栏 / 错误 / JSON / Mock 筛选，
   // 就只按条件渲染真实流量，免得诊断行混进筛选结果里说不清。
   const tlsRows = tlsOnly || tlsInDefaultView() ? tlsVisible() : [];
-  list.innerHTML =
-    tlsRows.map(tlsRowHtml).join('') + (tlsOnly ? '' : S.flows.map(rowHtml).join(''));
+  if (tlsOnly) {
+    list.innerHTML = tlsRows.map(tlsRowHtml).join('');
+  } else if (tlsRows.length) {
+    const merged = [
+      ...tlsRows.map((f) => ({ ts: Number(f.lastAt) || 0, html: tlsRowHtml(f) })),
+      ...S.flows.map((f) => ({ ts: Number(f.startedAt || f.ts || f.time) || 0, html: rowHtml(f) })),
+    ];
+    merged.sort((a, b) => b.ts - a.ts);
+    list.innerHTML = merged.map((x) => x.html).join('');
+  } else {
+    list.innerHTML = S.flows.map(rowHtml).join('');
+  }
   list.scrollTop = prevTop;
   $('#count').textContent = `${list.children.length} 条`;
   const empty = $('#listEmpty');
@@ -9576,7 +9586,7 @@ function bind() {
     } else if (msg.type === 'passthrough') {
       // 别的窗口（或 MCP）改了白名单：本地状态同步一份，列表标记才不会过时
       if (typeof msg.killed === 'number') S.ptLastKilled = msg.killed;
-      loadPassthrough();
+      loadPassthrough().then(() => scheduleRender());
       if (S.selected && S.selected.kind === 'tls') renderDetail();
     } else if (msg.type === 'passthrough-auto') {
       // 连续握手失败被自动跳过：把那一行就地改成「跳过解密」，并把白名单同步过来

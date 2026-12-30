@@ -346,7 +346,8 @@ class ConsoleServer {
     }
     if (this.proxy && typeof this.proxy.clearTlsFailures === 'function') {
       // 自动跳过的那条不清：列表里那一行就是「这个域名看不到明文」的唯一标记，
-      // 用户还要靠它点「重新尝试解密」。手动加白名单则照旧清掉诊断。
+      // 用户还要靠它点「重新尝试解密」。手动加白名单和被移除的规则则清掉诊断。
+      for (const rule of removed) this.proxy.clearTlsFailures(rule);
       for (const rule of next) {
         const m = meta[rule] || {};
         if (m.auto) continue;
